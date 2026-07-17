@@ -1,0 +1,21 @@
+[package]
+name = "fsync-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core primitives for fsync: content hashing, chunking, ids, and causality."
+
+[dependencies]
+blake3.workspace = true
+fastcdc.workspace = true
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true

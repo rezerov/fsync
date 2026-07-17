@@ -1,0 +1,35 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The fsync command-line client, sync engine, and daemon."
+
+[[bin]]
+name = "fsync"
+path = "src/main.rs"
+
+[lib]
+name = "cli"
+path = "src/lib.rs"
+
+[dependencies]
+fsync-core.workspace = true
+proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+rand.workspace = true
+clap.workspace = true
+ureq.workspace = true
+rusqlite.workspace = true
+notify.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+server = { path = "../server" }
+tempfile = "3"

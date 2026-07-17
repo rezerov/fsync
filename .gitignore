@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+
+# Local scratch for manual testing / demos — never committed.
+/.scratch/
+docs
