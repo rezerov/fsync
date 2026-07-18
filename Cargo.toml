@@ -26,7 +26,7 @@ anyhow = "1"
 hex = "0.4"
 rand = "0.8"
 proptest = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 ureq = { version = "2", features = ["json"] }
 tiny_http = "0.12"
 rusqlite = { version = "0.31", features = ["bundled"] }

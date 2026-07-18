@@ -1,4 +1,5 @@
-//! Per-folder client configuration, stored in `<root>/.fsync/config.json`.
+//! Per-folder client configuration, stored in the control directory
+//! (`<root>/.fsync/config.json` by default).
 
 use std::path::{Path, PathBuf};
 
@@ -7,22 +8,32 @@ use fsync_core::chunk::ChunkerParams;
 use fsync_core::{RepoId, ReplicaId};
 use serde::{Deserialize, Serialize};
 
-/// The control directory name inside a synced folder.
-pub const CONTROL_DIR: &str = ".fsync";
+/// The default control directory name.
+pub const DEFAULT_CONTROL_DIR: &str = ".fsync";
+
+/// The control directory name to use.
+///
+/// Configurable via the `FSYNC_CONTROL_DIR` environment variable so software
+/// embedding fsync (e.g. Delvisor) can use its own name like `.delvisor`.
+/// Defaults to [`DEFAULT_CONTROL_DIR`].
+pub fn control_dir_name() -> String {
+    std::env::var("FSYNC_CONTROL_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_CONTROL_DIR.to_string())
+}
 
 /// Persistent configuration for one attached working tree (one replica).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     /// Base URL of the server, e.g. `http://127.0.0.1:8080`.
     pub server_url: String,
-    /// The repo this folder is attached to (hex).
+    /// The repo (project) this folder is attached to (hex).
     pub repo_id: String,
     /// This replica's id (hex) — distinct per attached folder, even on one device.
     pub replica_id: String,
-    /// Bearer token for the server.
-    pub token: String,
-    /// Account username (for reference/re-login).
-    pub username: String,
+    /// The workspace private key used to authenticate with the server.
+    pub workspace_key: String,
     /// Chunker parameters, fixed at repo creation so all replicas agree.
     pub min_size: u32,
     /// Average chunk size.
@@ -32,9 +43,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// The `.fsync` control directory for `root`.
+    /// The control directory for `root`.
     pub fn control_dir(root: &Path) -> PathBuf {
-        root.join(CONTROL_DIR)
+        root.join(control_dir_name())
     }
 
     /// The config file path for `root`.
@@ -55,15 +66,16 @@ impl Config {
     /// Load configuration for `root`.
     pub fn load(root: &Path) -> Result<Config> {
         let path = Self::path(root);
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("read config {} (is this folder initialized?)", path.display()))?;
+        let bytes = std::fs::read(&path).with_context(|| {
+            format!("read config {} (is this folder initialized?)", path.display())
+        })?;
         let cfg = serde_json::from_slice(&bytes).context("parse config")?;
         Ok(cfg)
     }
 
-    /// Persist configuration for `root`, creating `.fsync/` if needed.
+    /// Persist configuration for `root`, creating the control dir if needed.
     pub fn save(&self, root: &Path) -> Result<()> {
-        std::fs::create_dir_all(Self::control_dir(root)).context("create .fsync dir")?;
+        std::fs::create_dir_all(Self::control_dir(root)).context("create control dir")?;
         let bytes = serde_json::to_vec_pretty(self).context("serialize config")?;
         std::fs::write(Self::path(root), bytes).context("write config")?;
         Ok(())

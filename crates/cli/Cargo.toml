@@ -29,6 +29,7 @@ ureq.workspace = true
 rusqlite.workspace = true
 notify.workspace = true
 walkdir.workspace = true
+dialoguer = { version = "0.11", features = ["fuzzy-select"] }
 
 [dev-dependencies]
 server = { path = "../server" }

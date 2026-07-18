@@ -13,7 +13,7 @@ use rand::rngs::ThreadRng;
 use walkdir::WalkDir;
 
 use crate::baseline::BaseEntry;
-use crate::config::CONTROL_DIR;
+use crate::config::control_dir_name;
 
 /// Where a chunk's bytes live in a local file, so they can be read for upload.
 #[derive(Clone, Debug)]
@@ -59,9 +59,10 @@ pub fn scan(
 ) -> Result<BTreeMap<String, LocalFile>> {
     let mut out = BTreeMap::new();
 
+    let control = control_dir_name();
     for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
         // Skip the control directory entirely.
-        !(e.file_type().is_dir() && e.file_name().to_str() == Some(CONTROL_DIR))
+        !(e.file_type().is_dir() && e.file_name().to_str() == Some(control.as_str()))
     }) {
         let entry = entry.context("walk error")?;
         if entry.file_type().is_dir() {

@@ -3,31 +3,27 @@
 //! on the trait (design decision Q9).
 
 use fsync_core::chunk::ChunkerParams;
-use fsync_core::{Digest, DeviceId, RepoId};
-use proto::{wire, CasOutcome, ChangeEntry, Session, Transport, TransportError};
+use fsync_core::{Digest, RepoId};
+use proto::{wire, CasOutcome, ChangeEntry, RepoInfo, Transport, TransportError};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 /// A blocking HTTP transport to an fsync server.
 pub struct HttpClient {
     base: String,
-    token: Option<String>,
+    key: Option<String>,
     agent: ureq::Agent,
 }
 
 impl HttpClient {
     /// Create a client for `base_url` (e.g. `http://127.0.0.1:8080`).
     pub fn new(base_url: &str) -> Self {
-        HttpClient {
-            base: base_url.trim_end_matches('/').to_string(),
-            token: None,
-            agent: ureq::agent(),
-        }
+        HttpClient { base: base_url.trim_end_matches('/').to_string(), key: None, agent: ureq::agent() }
     }
 
-    /// Set a previously-obtained bearer token (e.g. from stored config).
-    pub fn with_token(mut self, token: String) -> Self {
-        self.token = Some(token);
+    /// Attach a workspace key for authenticated requests.
+    pub fn with_key(mut self, key: String) -> Self {
+        self.key = Some(key);
         self
     }
 
@@ -36,7 +32,7 @@ impl HttpClient {
     }
 
     fn bearer(&self) -> String {
-        format!("Bearer {}", self.token.as_deref().unwrap_or(""))
+        format!("Bearer {}", self.key.as_deref().unwrap_or(""))
     }
 
     fn post_json<Req: Serialize, Res: DeserializeOwned>(
@@ -75,14 +71,37 @@ fn parse_json<Res: DeserializeOwned>(
     }
 }
 
+fn changes_from(resp: wire::ChangesResp) -> Result<Vec<ChangeEntry>, TransportError> {
+    resp.entries
+        .iter()
+        .map(|e| {
+            Ok(ChangeEntry {
+                seq: e.seq,
+                snapshot: Digest::from_hex(&e.snapshot)
+                    .map_err(|err| TransportError::Protocol(err.to_string()))?,
+            })
+        })
+        .collect()
+}
+
 impl Transport for HttpClient {
-    fn login(&mut self, username: &str, password: &str) -> Result<Session, TransportError> {
-        let req = wire::LoginReq { username: username.to_string(), password: password.to_string() };
-        let resp: wire::LoginResp = self.post_json("/v1/login", &req, false)?;
-        self.token = Some(resp.token.clone());
-        let device_id = DeviceId::from_hex(&resp.device_id)
-            .map_err(|e| TransportError::Protocol(format!("bad device id: {e}")))?;
-        Ok(Session { token: resp.token, device_id })
+    fn create_workspace(&self) -> Result<String, TransportError> {
+        let resp: wire::WorkspaceResp = self.post_json("/v1/workspaces", &(), false)?;
+        Ok(resp.key)
+    }
+
+    fn list_repos(&self) -> Result<Vec<RepoInfo>, TransportError> {
+        let resp: wire::RepoListResp = self.get_json("/v1/repos")?;
+        resp.repos
+            .iter()
+            .map(|r| {
+                Ok(RepoInfo {
+                    id: RepoId::from_hex(&r.repo_id)
+                        .map_err(|e| TransportError::Protocol(e.to_string()))?,
+                    name: r.name.clone(),
+                })
+            })
+            .collect()
     }
 
     fn create_repo(&self, name: &str, params: ChunkerParams) -> Result<RepoId, TransportError> {
@@ -164,24 +183,25 @@ impl Transport for HttpClient {
     fn changes(&self, repo: RepoId, cursor: u64) -> Result<Vec<ChangeEntry>, TransportError> {
         let resp: wire::ChangesResp =
             self.get_json(&format!("/v1/repos/{}/changes?cursor={}", repo.to_hex(), cursor))?;
-        resp.entries
-            .iter()
-            .map(|e| {
-                Ok(ChangeEntry {
-                    seq: e.seq,
-                    snapshot: Digest::from_hex(&e.snapshot)
-                        .map_err(|err| TransportError::Protocol(err.to_string()))?,
-                })
-            })
-            .collect()
+        changes_from(resp)
+    }
+
+    fn changes_longpoll(
+        &self,
+        repo: RepoId,
+        cursor: u64,
+    ) -> Result<Vec<ChangeEntry>, TransportError> {
+        let resp: wire::ChangesResp = self
+            .get_json(&format!("/v1/repos/{}/changes/longpoll?cursor={}", repo.to_hex(), cursor))?;
+        changes_from(resp)
     }
 }
 
 fn parse_opt_digest(v: Option<String>) -> Result<Option<Digest>, TransportError> {
     match v {
-        Some(h) => Ok(Some(
-            Digest::from_hex(&h).map_err(|e| TransportError::Protocol(e.to_string()))?,
-        )),
+        Some(h) => {
+            Ok(Some(Digest::from_hex(&h).map_err(|e| TransportError::Protocol(e.to_string()))?))
+        }
         None => Ok(None),
     }
 }

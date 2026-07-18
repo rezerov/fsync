@@ -2,14 +2,17 @@
 //!
 //! Deliberately dumb (design `03` §1): it stores content-addressed objects,
 //! answers have/want, holds the per-repo head advanced only by compare-and-swap,
-//! appends a change journal, and enforces owner-only access. It never merges.
+//! appends a change journal, and enforces workspace access. It never merges.
 //!
-//! Storage split (design `02` §6): immutable objects live on the filesystem
-//! (`<data>/objects/<repo>/<ab>/<rest>`); mutable metadata (accounts, repos,
-//! heads, journal) lives in SQLite (`<data>/meta.db`). Milestone-1 auth is
-//! minimal built-in accounts (decision Q1): usernames + plaintext dev passwords +
-//! bearer tokens. The server is single-threaded (one request at a time); requests
-//! are short (no long-poll yet — clients poll `changes`).
+//! Auth is a **workspace private key**: `POST /v1/workspaces` mints one; every
+//! other request presents it as a bearer token. Repos ("projects") belong to a
+//! workspace; a key can see and touch only its own workspace's repos.
+//!
+//! Storage split (design `02` §6): immutable objects on the filesystem
+//! (`<data>/objects/<repo>/<ab>/<rest>`); mutable metadata (workspaces, repos,
+//! heads, journal) in SQLite (`<data>/meta.db`). The server runs a small pool of
+//! worker threads (each with its own SQLite connection) so a blocking long-poll
+//! never starves other requests.
 
 #![forbid(unsafe_code)]
 
@@ -19,10 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use fsync_core::{Digest, DeviceId, RepoId};
+use fsync_core::{Digest, RepoId};
 use proto::wire;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -30,6 +33,13 @@ use serde::Serialize;
 use tiny_http::{Header, Method, Request, Response, Server};
 
 type Resp = Response<Cursor<Vec<u8>>>;
+
+/// How long a long-poll request blocks before returning empty.
+const LONGPOLL_TIMEOUT: Duration = Duration::from_secs(25);
+/// How often the long-poll loop re-checks the journal.
+const LONGPOLL_TICK: Duration = Duration::from_millis(250);
+/// Number of request-handling worker threads.
+const WORKERS: usize = 4;
 
 /// The server application: its SQLite connection and object directory.
 pub struct App {
@@ -44,14 +54,12 @@ impl App {
         let objects_dir = data_dir.join("objects");
         std::fs::create_dir_all(&objects_dir).context("create objects dir")?;
         let conn = Connection::open(data_dir.join("meta.db")).context("open sqlite")?;
+        conn.busy_timeout(Duration::from_secs(5)).ok();
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS users(
-                 username TEXT PRIMARY KEY, password TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS tokens(
-                 token TEXT PRIMARY KEY, username TEXT NOT NULL, device_id TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS workspaces(key TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS repos(
-                 repo_id TEXT PRIMARY KEY, name TEXT, owner TEXT NOT NULL,
+                 repo_id TEXT PRIMARY KEY, name TEXT, workspace TEXT NOT NULL,
                  min_size INTEGER, avg_size INTEGER, max_size INTEGER, head TEXT);
              CREATE TABLE IF NOT EXISTS journal(
                  repo_id TEXT NOT NULL, seq INTEGER NOT NULL, snapshot TEXT NOT NULL,
@@ -84,15 +92,16 @@ impl App {
         let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
 
         match (method, segs.as_slice()) {
-            (Method::Post, ["v1", "login"]) => self.login(body),
+            (Method::Post, ["v1", "workspaces"]) => self.create_workspace(),
 
-            (Method::Post, ["v1", "repos"]) => {
-                let user = require_auth(&self.conn, auth)?;
-                match user {
-                    Some(u) => self.create_repo(&u, body),
-                    None => Ok(unauthorized()),
-                }
-            }
+            (Method::Get, ["v1", "repos"]) => match self.workspace(auth)? {
+                Some(ws) => self.list_repos(&ws),
+                None => Ok(unauthorized()),
+            },
+            (Method::Post, ["v1", "repos"]) => match self.workspace(auth)? {
+                Some(ws) => self.create_repo(&ws, body),
+                None => Ok(unauthorized()),
+            },
 
             (Method::Get, ["v1", "repos", repo, "head"]) => {
                 let repo = *repo;
@@ -116,26 +125,28 @@ impl App {
             }
             (Method::Get, ["v1", "repos", repo, "changes"]) => {
                 let repo = *repo;
-                let cursor = query
-                    .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("cursor=")))
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                self.with_repo(auth, repo, |app, r| app.changes(r, cursor))
+                let cursor = parse_cursor(query);
+                self.with_repo(auth, repo, |app, r| app.changes(r, cursor, false))
+            }
+            (Method::Get, ["v1", "repos", repo, "changes", "longpoll"]) => {
+                let repo = *repo;
+                let cursor = parse_cursor(query);
+                self.with_repo(auth, repo, |app, r| app.changes(r, cursor, true))
             }
 
             _ => Ok(json(404, &wire::ErrorResp { message: "not found".into() })),
         }
     }
 
-    /// Resolve auth + repo ownership, then run `f` with the parsed repo id.
+    /// Resolve the workspace key, verify repo ownership, then run `f`.
     fn with_repo(
         &mut self,
         auth: Option<&str>,
         repo_hex: &str,
         f: impl FnOnce(&mut App, RepoId) -> Result<Resp>,
     ) -> Result<Resp> {
-        let user = match require_auth(&self.conn, auth)? {
-            Some(u) => u,
+        let ws = match self.workspace(auth)? {
+            Some(w) => w,
             None => return Ok(unauthorized()),
         };
         let repo = match RepoId::from_hex(repo_hex) {
@@ -144,47 +155,48 @@ impl App {
         };
         let owner: Option<String> = self
             .conn
-            .query_row("SELECT owner FROM repos WHERE repo_id=?1", params![repo_hex], |r| r.get(0))
+            .query_row("SELECT workspace FROM repos WHERE repo_id=?1", params![repo_hex], |r| {
+                r.get(0)
+            })
             .optional()?;
         match owner {
-            Some(o) if o == user => f(self, repo),
-            // Hide existence of repos the user doesn't own.
+            Some(o) if o == ws => f(self, repo),
             _ => Ok(json(404, &wire::ErrorResp { message: "no such repo".into() })),
         }
     }
 
-    fn login(&mut self, body: &[u8]) -> Result<Resp> {
-        let req: wire::LoginReq = match serde_json::from_slice(body) {
-            Ok(r) => r,
-            Err(e) => return Ok(json(400, &wire::ErrorResp { message: e.to_string() })),
+    /// Resolve the authenticated workspace key, if valid.
+    fn workspace(&self, auth: Option<&str>) -> Result<Option<String>> {
+        let key = match auth.and_then(|h| h.strip_prefix("Bearer ")) {
+            Some(k) => k,
+            None => return Ok(None),
         };
-        let existing: Option<String> = self
+        let exists: Option<String> = self
             .conn
-            .query_row("SELECT password FROM users WHERE username=?1", params![req.username], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT key FROM workspaces WHERE key=?1", params![key], |r| r.get(0))
             .optional()?;
-        match existing {
-            Some(pw) if pw != req.password => return Ok(unauthorized()),
-            Some(_) => {}
-            None => {
-                self.conn.execute(
-                    "INSERT INTO users(username, password) VALUES(?1, ?2)",
-                    params![req.username, req.password],
-                )?;
-            }
-        }
-        let mut rng = rand::thread_rng();
-        let device_id = DeviceId::generate(&mut rng).to_hex();
-        let token = random_token();
-        self.conn.execute(
-            "INSERT INTO tokens(token, username, device_id) VALUES(?1, ?2, ?3)",
-            params![token, req.username, device_id],
-        )?;
-        Ok(json(200, &wire::LoginResp { token, device_id }))
+        Ok(exists)
     }
 
-    fn create_repo(&mut self, user: &str, body: &[u8]) -> Result<Resp> {
+    fn create_workspace(&mut self) -> Result<Resp> {
+        let key = random_key();
+        self.conn.execute("INSERT INTO workspaces(key) VALUES(?1)", params![key])?;
+        Ok(json(200, &wire::WorkspaceResp { key }))
+    }
+
+    fn list_repos(&mut self, ws: &str) -> Result<Resp> {
+        let mut stmt = self.conn.prepare("SELECT repo_id, name FROM repos WHERE workspace=?1")?;
+        let rows = stmt.query_map(params![ws], |r| {
+            Ok(wire::RepoInfoWire { repo_id: r.get(0)?, name: r.get::<_, Option<String>>(1)?.unwrap_or_default() })
+        })?;
+        let mut repos = Vec::new();
+        for row in rows {
+            repos.push(row?);
+        }
+        Ok(json(200, &wire::RepoListResp { repos }))
+    }
+
+    fn create_repo(&mut self, ws: &str, body: &[u8]) -> Result<Resp> {
         let req: wire::CreateRepoReq = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => return Ok(json(400, &wire::ErrorResp { message: e.to_string() })),
@@ -192,9 +204,9 @@ impl App {
         let mut rng = rand::thread_rng();
         let repo_id = RepoId::generate(&mut rng).to_hex();
         self.conn.execute(
-            "INSERT INTO repos(repo_id, name, owner, min_size, avg_size, max_size, head)
+            "INSERT INTO repos(repo_id, name, workspace, min_size, avg_size, max_size, head)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-            params![repo_id, req.name, user, req.min_size, req.avg_size, req.max_size],
+            params![repo_id, req.name, ws, req.min_size, req.avg_size, req.max_size],
         )?;
         Ok(json(200, &wire::CreateRepoResp { repo_id }))
     }
@@ -235,7 +247,6 @@ impl App {
             tx.commit()?;
             Some(req.new.clone())
         } else {
-            // Reject: leave head untouched (transaction rolls back on drop).
             current
         };
         Ok(json(200, &wire::CasResp { accepted, head }))
@@ -263,7 +274,6 @@ impl App {
             Ok(d) => d,
             Err(_) => return Ok(json(400, &wire::ErrorResp { message: "bad object id".into() })),
         };
-        // Content-address integrity: the id must be the hash of the bytes.
         if Digest::of(body) != digest {
             return Ok(json(400, &wire::ErrorResp { message: "content does not match id".into() }));
         }
@@ -272,7 +282,6 @@ impl App {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            // Write to a temp file then rename for atomic, idempotent puts.
             let tmp = path.with_extension("tmp");
             std::fs::write(&tmp, body)?;
             std::fs::rename(&tmp, &path)?;
@@ -284,19 +293,30 @@ impl App {
         if Digest::from_hex(hash).is_err() {
             return Ok(json(400, &wire::ErrorResp { message: "bad object id".into() }));
         }
-        let path = self.object_path(&repo, hash);
-        match std::fs::read(&path) {
+        match std::fs::read(self.object_path(&repo, hash)) {
             Ok(bytes) => Ok(octet_stream(200, bytes)),
             Err(_) => Ok(json(404, &wire::ErrorResp { message: "no such object".into() })),
         }
     }
 
-    fn changes(&mut self, repo: RepoId, cursor: u64) -> Result<Resp> {
-        let repo_hex = repo.to_hex();
+    /// Serve the change feed. When `longpoll` is set, block until there is
+    /// something after `cursor` (or the timeout elapses).
+    fn changes(&mut self, repo: RepoId, cursor: u64, longpoll: bool) -> Result<Resp> {
+        let deadline = Instant::now() + LONGPOLL_TIMEOUT;
+        loop {
+            let (entries, max_seq) = self.query_changes(&repo, cursor)?;
+            if !longpoll || !entries.is_empty() || Instant::now() >= deadline {
+                return Ok(json(200, &wire::ChangesResp { entries, cursor: max_seq }));
+            }
+            std::thread::sleep(LONGPOLL_TICK);
+        }
+    }
+
+    fn query_changes(&mut self, repo: &RepoId, cursor: u64) -> Result<(Vec<wire::ChangeEntryWire>, u64)> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, snapshot FROM journal WHERE repo_id=?1 AND seq>?2 ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![repo_hex, cursor as i64], |r| {
+        let rows = stmt.query_map(params![repo.to_hex(), cursor as i64], |r| {
             Ok(wire::ChangeEntryWire { seq: r.get::<_, i64>(0)? as u64, snapshot: r.get(1)? })
         })?;
         let mut entries = Vec::new();
@@ -306,7 +326,7 @@ impl App {
             max_seq = max_seq.max(e.seq);
             entries.push(e);
         }
-        Ok(json(200, &wire::ChangesResp { entries, cursor: max_seq }))
+        Ok((entries, max_seq))
     }
 
     fn object_path(&self, repo: &RepoId, hash: &str) -> PathBuf {
@@ -315,12 +335,12 @@ impl App {
     }
 }
 
-/// A running server on a background thread, for tests and embedding.
+/// A running server on a pool of background threads.
 pub struct Handle {
     /// The address the server bound to (useful with `:0` ephemeral ports).
     pub addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    joins: Vec<JoinHandle<()>>,
 }
 
 impl Handle {
@@ -333,31 +353,35 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(join) = self.join.take() {
+        for join in self.joins.drain(..) {
             let _ = join.join();
         }
     }
 }
 
-/// Bind a server and run it on a background thread. Pass `127.0.0.1:0` to get an
-/// ephemeral port (read back from [`Handle::addr`]).
+/// Bind a server and run a worker pool on background threads. Pass `127.0.0.1:0`
+/// for an ephemeral port (read back from [`Handle::addr`]).
 pub fn spawn(data_dir: PathBuf, bind: &str) -> Result<Handle> {
-    let server = Server::http(bind).map_err(|e| anyhow!("bind {bind}: {e}"))?;
+    // Migrate once up front so worker connections never race on table creation.
+    App::open(&data_dir)?;
+    let server = Arc::new(Server::http(bind).map_err(|e| anyhow!("bind {bind}: {e}"))?);
     let addr = server
         .server_addr()
         .to_ip()
         .ok_or_else(|| anyhow!("server bound to a non-ip address"))?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    let stop = shutdown.clone();
-    let join = std::thread::spawn(move || {
-        let mut app = App::open(&data_dir).expect("open server app");
-        run(&mut app, &server, &stop);
-    });
-    Ok(Handle { addr, shutdown, join: Some(join) })
+    let mut joins = Vec::new();
+    for _ in 0..WORKERS {
+        let server = server.clone();
+        let data_dir = data_dir.clone();
+        let stop = shutdown.clone();
+        joins.push(std::thread::spawn(move || worker(&server, &data_dir, &stop)));
+    }
+    Ok(Handle { addr, shutdown, joins })
 }
 
-/// Run the accept loop until `shutdown` is set.
-pub fn run(app: &mut App, server: &Server, shutdown: &AtomicBool) {
+fn worker(server: &Server, data_dir: &Path, shutdown: &AtomicBool) {
+    let mut app = App::open(data_dir).expect("open server app");
     while !shutdown.load(Ordering::Relaxed) {
         match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(request)) => app.handle(request),
@@ -367,15 +391,11 @@ pub fn run(app: &mut App, server: &Server, shutdown: &AtomicBool) {
     }
 }
 
-fn require_auth(conn: &Connection, auth: Option<&str>) -> Result<Option<String>> {
-    let token = match auth.and_then(|h| h.strip_prefix("Bearer ")) {
-        Some(t) => t,
-        None => return Ok(None),
-    };
-    let user: Option<String> = conn
-        .query_row("SELECT username FROM tokens WHERE token=?1", params![token], |r| r.get(0))
-        .optional()?;
-    Ok(user)
+fn parse_cursor(query: Option<&str>) -> u64 {
+    query
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("cursor=")))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn header_value(request: &Request, name: &str) -> Option<String> {
@@ -386,8 +406,8 @@ fn header_value(request: &Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-fn random_token() -> String {
-    let mut bytes = [0u8; 24];
+fn random_key() -> String {
+    let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }

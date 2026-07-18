@@ -39,7 +39,7 @@ pub struct SyncSummary {
 /// Run one reconcile cycle for the folder at `root`.
 pub fn sync(root: &Path) -> Result<SyncSummary> {
     let cfg = Config::load(root)?;
-    let client = HttpClient::new(&cfg.server_url).with_token(cfg.token.clone());
+    let client = HttpClient::new(&cfg.server_url).with_key(cfg.workspace_key.clone());
     let repo = cfg.repo()?;
     let replica = cfg.replica()?;
     let params = cfg.params();

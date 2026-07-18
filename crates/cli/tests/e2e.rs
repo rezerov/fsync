@@ -21,44 +21,38 @@ fn start_server() -> (server::Handle, TempDir) {
     (handle, data)
 }
 
-/// Log in, create a repo, and write config into `dir`. Returns the repo id (hex).
-fn init_repo(url: &str, user: &str, pass: &str, dir: &Path) -> String {
-    let params = ChunkerParams::default();
-    let mut client = HttpClient::new(url);
-    let session = client.login(user, pass).unwrap();
-    let repo = client.create_repo("test", params).unwrap();
-    let mut rng = rand::thread_rng();
-    let cfg = Config {
-        server_url: url.to_string(),
-        repo_id: repo.to_hex(),
-        replica_id: ReplicaId::generate(&mut rng).to_hex(),
-        token: session.token,
-        username: user.to_string(),
-        min_size: params.min_size,
-        avg_size: params.avg_size,
-        max_size: params.max_size,
-    };
-    cfg.save(dir).unwrap();
-    repo.to_hex()
+/// Create a workspace and return its key.
+fn make_workspace(url: &str) -> String {
+    HttpClient::new(url).create_workspace().unwrap()
 }
 
-/// Log in and attach `dir` to an existing repo.
-fn attach_repo(url: &str, user: &str, pass: &str, repo: &str, dir: &Path) {
+/// Write per-folder config for `dir` tracking `repo` in the given workspace.
+fn write_config(url: &str, key: &str, repo: &str, dir: &Path) {
     let params = ChunkerParams::default();
-    let mut client = HttpClient::new(url);
-    let session = client.login(user, pass).unwrap();
     let mut rng = rand::thread_rng();
     let cfg = Config {
         server_url: url.to_string(),
         repo_id: repo.to_string(),
         replica_id: ReplicaId::generate(&mut rng).to_hex(),
-        token: session.token,
-        username: user.to_string(),
+        workspace_key: key.to_string(),
         min_size: params.min_size,
         avg_size: params.avg_size,
         max_size: params.max_size,
     };
     cfg.save(dir).unwrap();
+}
+
+/// Create a project (repo) in the workspace, configure `dir` for it, return its id.
+fn init_repo(url: &str, key: &str, dir: &Path) -> String {
+    let client = HttpClient::new(url).with_key(key.to_string());
+    let repo = client.create_repo("test", ChunkerParams::default()).unwrap();
+    write_config(url, key, &repo.to_hex(), dir);
+    repo.to_hex()
+}
+
+/// Attach `dir` to an existing project in the workspace.
+fn attach_repo(url: &str, key: &str, repo: &str, dir: &Path) {
+    write_config(url, key, repo, dir);
 }
 
 fn write(dir: &Path, rel: &str, contents: &str) {
@@ -90,15 +84,17 @@ fn two_folders_converge_and_propagate_edits() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
 
+    let key = make_workspace(&url);
+
     // A creates the repo with one file and pushes.
     write(a.path(), "notes.txt", "hello from A");
     write(a.path(), "sub/dir/file.txt", "nested");
-    let repo = init_repo(&url, "alice", "pw", a.path());
+    let repo = init_repo(&url, &key, a.path());
     let s = engine::sync(a.path()).unwrap();
     assert!(s.changed);
 
     // B attaches and pulls both files down.
-    attach_repo(&url, "alice", "pw", &repo, b.path());
+    attach_repo(&url, &key, &repo, b.path());
     let s = engine::sync(b.path()).unwrap();
     assert!(s.changed);
     assert_eq!(read(b.path(), "notes.txt"), "hello from A");
@@ -123,16 +119,42 @@ fn two_folders_converge_and_propagate_edits() {
 }
 
 #[test]
+fn workspace_lists_its_projects() {
+    let (server, _data) = start_server();
+    let url = server.base_url();
+    let key = make_workspace(&url);
+    let client = HttpClient::new(&url).with_key(key.clone());
+
+    // A fresh workspace has no projects.
+    assert!(client.list_repos().unwrap().is_empty());
+
+    // Create two projects; both should be listed (this is what `fsync track`
+    // feeds into the fuzzy finder).
+    let a = client.create_repo("alpha", ChunkerParams::default()).unwrap();
+    let b = client.create_repo("beta", ChunkerParams::default()).unwrap();
+    let repos = client.list_repos().unwrap();
+    assert_eq!(repos.len(), 2);
+    let ids: Vec<_> = repos.iter().map(|r| r.id).collect();
+    assert!(ids.contains(&a) && ids.contains(&b));
+
+    // A different workspace cannot see them.
+    let other = make_workspace(&url);
+    let other_client = HttpClient::new(&url).with_key(other);
+    assert!(other_client.list_repos().unwrap().is_empty());
+}
+
+#[test]
 fn concurrent_edit_produces_deterministic_conflicted_copy() {
     let (server, _data) = start_server();
     let url = server.base_url();
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
 
+    let key = make_workspace(&url);
     write(a.path(), "doc.txt", "base");
-    let repo = init_repo(&url, "bob", "pw", a.path());
+    let repo = init_repo(&url, &key, a.path());
     engine::sync(a.path()).unwrap();
-    attach_repo(&url, "bob", "pw", &repo, b.path());
+    attach_repo(&url, &key, &repo, b.path());
     engine::sync(b.path()).unwrap();
     assert_eq!(read(b.path(), "doc.txt"), "base");
 

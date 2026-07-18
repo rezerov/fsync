@@ -2,8 +2,11 @@
 //!
 //! The control plane is small JSON messages ([`wire`]); object bodies are raw
 //! bytes. The [`Transport`] trait is the narrow seam (decision Q9) between the
-//! sync engine and however it talks to a server — today an HTTP client, later
-//! potentially another transport — so all sync logic stays transport-blind.
+//! sync engine and however it talks to a server.
+//!
+//! Authentication is a **workspace private key**: creating a workspace returns a
+//! key; every other call presents it as a bearer token. Repos ("projects") belong
+//! to a workspace, and a key grants access to exactly its workspace's repos.
 //!
 //! Digests and ids cross the wire as lowercase hex strings.
 
@@ -24,18 +27,18 @@ pub enum TransportError {
     /// A response could not be parsed / a field was malformed.
     #[error("protocol error: {0}")]
     Protocol(String),
-    /// Authentication is required or failed.
+    /// Authentication is required or failed (bad or missing workspace key).
     #[error("unauthorized: {0}")]
     Unauthorized(String),
 }
 
-/// A successful login: the credentials the client stores for later requests.
-#[derive(Clone, Debug)]
-pub struct Session {
-    /// Bearer token sent on subsequent requests.
-    pub token: String,
-    /// The device id the server assigned.
-    pub device_id: fsync_core::DeviceId,
+/// A repo (project) as listed for a workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoInfo {
+    /// The repo id.
+    pub id: RepoId,
+    /// The human-readable project name.
+    pub name: String,
 }
 
 /// The outcome of a head compare-and-swap.
@@ -61,11 +64,13 @@ pub struct ChangeEntry {
 
 /// The narrow client-to-server transport. All sync logic depends only on this.
 pub trait Transport {
-    /// Authenticate (creating the account on first use, in the dev server) and
-    /// store the resulting session for subsequent calls.
-    fn login(&mut self, username: &str, password: &str) -> Result<Session, TransportError>;
+    /// Create a new workspace and return its private key. No auth required.
+    fn create_workspace(&self) -> Result<String, TransportError>;
 
-    /// Create a new repo and return its id.
+    /// List the repos (projects) in the authenticated workspace.
+    fn list_repos(&self) -> Result<Vec<RepoInfo>, TransportError>;
+
+    /// Create a new repo in the authenticated workspace and return its id.
     fn create_repo(&self, name: &str, params: ChunkerParams) -> Result<RepoId, TransportError>;
 
     /// The current head snapshot id for a repo (None if empty).
@@ -88,30 +93,43 @@ pub trait Transport {
     /// Download an object by id.
     fn get_object(&self, repo: RepoId, id: Digest) -> Result<Vec<u8>, TransportError>;
 
-    /// Journal entries strictly after `cursor`.
+    /// Journal entries strictly after `cursor` (returns immediately).
     fn changes(&self, repo: RepoId, cursor: u64) -> Result<Vec<ChangeEntry>, TransportError>;
+
+    /// Block until journal entries exist after `cursor` (or the server times out),
+    /// then return them. An empty result means "timed out, nothing new yet".
+    fn changes_longpoll(
+        &self,
+        repo: RepoId,
+        cursor: u64,
+    ) -> Result<Vec<ChangeEntry>, TransportError>;
 }
 
 /// JSON control-plane message types, shared by client and server.
 pub mod wire {
     use serde::{Deserialize, Serialize};
 
-    /// `POST /v1/login`
+    /// Response to `POST /v1/workspaces`.
     #[derive(Serialize, Deserialize)]
-    pub struct LoginReq {
-        /// Account username.
-        pub username: String,
-        /// Account password (dev-mode plaintext over TLS in real deployments).
-        pub password: String,
+    pub struct WorkspaceResp {
+        /// The new workspace private key.
+        pub key: String,
     }
 
-    /// Response to a successful login.
+    /// One repo in a workspace listing.
     #[derive(Serialize, Deserialize)]
-    pub struct LoginResp {
-        /// Bearer token.
-        pub token: String,
-        /// Assigned device id (hex).
-        pub device_id: String,
+    pub struct RepoInfoWire {
+        /// Repo id (hex).
+        pub repo_id: String,
+        /// Project name.
+        pub name: String,
+    }
+
+    /// Response to `GET /v1/repos` (list).
+    #[derive(Serialize, Deserialize)]
+    pub struct RepoListResp {
+        /// The workspace's repos.
+        pub repos: Vec<RepoInfoWire>,
     }
 
     /// `POST /v1/repos`

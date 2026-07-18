@@ -1,12 +1,10 @@
 //! `fsync-server` binary entry point.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use clap::Parser;
-use server::{run, App};
-use tiny_http::Server;
 
 /// The reference fsync server.
 #[derive(Parser)]
@@ -21,16 +19,26 @@ struct Args {
     addr: String,
 }
 
+const BANNER: &str = r#"
+     __                    __
+   / _|___ _  _ _ _  __  / /
+  |  _(_-< || | ' \/ _| /_/
+  |_| /__/\_, |_||_\__|(_)
+          |__/   file sync engine
+"#;
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    let server = Server::http(&args.addr).map_err(|e| anyhow!("bind {}: {e}", args.addr))?;
-    let bound = server.server_addr().to_ip().ok_or_else(|| anyhow!("non-ip bind address"))?;
-    let mut app = App::open(&args.data_dir)?;
-    eprintln!("fsync-server listening on http://{bound}  (data: {})", args.data_dir.display());
+    let handle = server::spawn(args.data_dir.clone(), &args.addr)?;
 
-    // Runs until the process is signalled; there is no in-process shutdown flag
-    // for the standalone binary.
-    let never = AtomicBool::new(false);
-    run(&mut app, &server, &never);
-    Ok(())
+    println!("{BANNER}");
+    println!("  version   {}", env!("CARGO_PKG_VERSION"));
+    println!("  listening http://{}", handle.addr);
+    println!("  data dir  {}", args.data_dir.display());
+    println!("  workers   ready — press Ctrl-C to stop\n");
+
+    // The worker pool runs on background threads; keep the process alive.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
 }
