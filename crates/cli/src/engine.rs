@@ -34,10 +34,20 @@ pub struct SyncSummary {
     pub changed: bool,
     /// The head snapshot id after the sync (hex), if any.
     pub head: Option<String>,
+    /// True when the sync was skipped because a git operation was in progress.
+    pub quiesced: bool,
 }
 
 /// Run one reconcile cycle for the folder at `root`.
+///
+/// If a git operation (merge, rebase, checkout holding the index lock, …) is in
+/// progress, the sync **quiesces**: it returns immediately without touching the
+/// tree, because the working tree and `.git` are transiently inconsistent and
+/// capturing them would propagate a half-applied state (design `02` §1.3).
 pub fn sync(root: &Path) -> Result<SyncSummary> {
+    if fsync_core::git::operation_in_progress(root) {
+        return Ok(SyncSummary { quiesced: true, ..Default::default() });
+    }
     let cfg = Config::load(root)?;
     let client = HttpClient::new(&cfg.server_url).with_key(cfg.workspace_key.clone());
     let repo = cfg.repo()?;
@@ -160,6 +170,7 @@ pub fn sync(root: &Path) -> Result<SyncSummary> {
             conflicts: plan.conflicts,
             changed: true,
             head: Some(snapshot_id.to_hex()),
+            quiesced: false,
         });
     }
 

@@ -34,3 +34,4 @@ dialoguer = { version = "0.11", features = ["fuzzy-select"] }
 [dev-dependencies]
 server = { path = "../server" }
 tempfile = "3"
+proptest.workspace = true

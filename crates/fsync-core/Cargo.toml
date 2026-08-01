@@ -19,3 +19,4 @@ rand.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 rand.workspace = true
+tempfile = "3"

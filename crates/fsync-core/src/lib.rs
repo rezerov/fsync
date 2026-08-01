@@ -17,13 +17,17 @@
 #![forbid(unsafe_code)]
 
 pub mod chunk;
+pub mod git;
 pub mod hash;
 pub mod id;
+pub mod ignore;
 pub mod object;
 pub mod version_vector;
 
 pub use chunk::{Chunk, ChunkerParams};
+pub use git::GitPathClass;
 pub use hash::Digest;
 pub use id::{DeviceId, NodeId, RepoId, ReplicaId};
+pub use ignore::IgnoreSet;
 pub use object::{FileKind, Manifest, PathEntry, Snapshot};
 pub use version_vector::{Causality, VersionVector};
